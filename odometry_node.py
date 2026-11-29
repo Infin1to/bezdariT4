@@ -92,13 +92,19 @@ class OdometryNode(Node):
             self.scan_callback,
             sensor_qos
         )
+        command_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=20,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE
+        )
+
         self.create_subscription(
             Twist,
             "/cmd_vel",
             self.cmd_callback,
-            20
+            command_qos
         )
-
         self.initial_quaternion = None
         self.relative_quaternion = np.array([0.0, 0.0, 0.0, 1.0])
         self.output_quaternion = self.relative_quaternion.copy()
@@ -124,10 +130,7 @@ class OdometryNode(Node):
         return self.get_clock().now().nanoseconds * 1e-9
 
     def active_command(self):
-        now = self.now_seconds()
         if self.last_command_time < 0.0:
-            return np.zeros(2), 0.0
-        if now - self.last_command_time > 0.5:
             return np.zeros(2), 0.0
         return self.command_linear.copy(), self.command_angular
 
@@ -235,62 +238,87 @@ class OdometryNode(Node):
             return
 
         command_linear, command_angular = self.active_command()
-        midpoint_yaw = self.previous_yaw + 0.5 * (
-            math.atan2(math.sin(yaw - self.previous_yaw), math.cos(yaw - self.previous_yaw))
+        has_command = self.last_command_time >= 0.0
+
+        yaw_change = math.atan2(
+            math.sin(yaw - self.previous_yaw),
+            math.cos(yaw - self.previous_yaw)
         )
+        midpoint_yaw = self.previous_yaw + 0.5 * yaw_change
 
         predicted_trunk = (
             self.trunk_position
-            + rotation(midpoint_yaw) @ (0.93 * command_linear) * dt
+            + rotation(midpoint_yaw)
+            @ (0.93 * command_linear)
+            * dt
         )
-
         predicted_scan = (
             predicted_trunk
             + rotation(yaw) @ SCAN_OFFSET
         )
 
-        linear_command_size = float(np.linalg.norm(command_linear))
+        linear_command_size = float(
+            np.linalg.norm(command_linear)
+        )
 
-        if linear_command_size < 0.025:
+        if has_command and linear_command_size < 0.025:
             candidate_trunk = self.trunk_position.copy()
-            accepted_scan = (
-                candidate_trunk
-                + rotation(yaw) @ SCAN_OFFSET
-            )
         else:
-            accepted_scan, quality = self.match_translation(
+            matched_scan, quality = self.match_translation(
                 self.previous_world_scan,
                 current_rotated,
                 predicted_scan
             )
 
-            candidate_trunk = (
-                accepted_scan
+            raw_candidate = (
+                matched_scan
                 - rotation(yaw) @ SCAN_OFFSET
             )
-
-            displacement = candidate_trunk - self.trunk_position
+            raw_displacement = (
+                raw_candidate - self.trunk_position
+            )
             maximum_displacement = max(0.08, 0.45 * dt)
 
-            if (
-                not np.isfinite(candidate_trunk).all()
-                or np.linalg.norm(displacement) > maximum_displacement
-                or quality > 0.22
-            ):
-                candidate_trunk = predicted_trunk
-                accepted_scan = (
-                    candidate_trunk
-                    + rotation(yaw) @ SCAN_OFFSET
-                )
+            valid_match = (
+                np.isfinite(raw_candidate).all()
+                and np.linalg.norm(raw_displacement)
+                <= maximum_displacement
+                and quality <= 0.22
+            )
+
+            if has_command:
+                if valid_match:
+                    candidate_trunk = (
+                        0.15 * raw_candidate
+                        + 0.85 * predicted_trunk
+                    )
+                else:
+                    candidate_trunk = predicted_trunk
             else:
-                candidate_trunk = (
-                    0.15 * candidate_trunk
-                    + 0.85 * predicted_trunk
-                )
-                accepted_scan = (
-                    candidate_trunk
-                    + rotation(yaw) @ SCAN_OFFSET
-                )
+                if valid_match:
+                    displacement = 0.70 * raw_displacement
+
+                    if (
+                        np.linalg.norm(displacement) < 0.020
+                        and np.linalg.norm(
+                            self.angular_velocity
+                        ) < 0.04
+                    ):
+                        displacement[:] = 0.0
+
+                    candidate_trunk = (
+                        self.trunk_position
+                        + displacement
+                    )
+                else:
+                    candidate_trunk = (
+                        self.trunk_position.copy()
+                    )
+
+        accepted_scan = (
+            candidate_trunk
+            + rotation(yaw) @ SCAN_OFFSET
+        )
 
         velocity = (
             candidate_trunk - self.trunk_position
@@ -359,30 +387,6 @@ class OdometryNode(Node):
         return position, quality
 
     def selected_quaternion(self):
-        command_linear, command_angular = self.active_command()
-        stationary = (
-            np.linalg.norm(command_linear) < 0.025
-            and abs(command_angular) < 0.025
-            and np.linalg.norm(self.angular_velocity) < 0.04
-        )
-
-        now = self.now_seconds()
-
-        if stationary:
-            if self.stationary_since is None:
-                self.stationary_since = now
-                self.held_quaternion = None
-
-            if now - self.stationary_since >= 0.5:
-                if self.held_quaternion is None:
-                    self.held_quaternion = (
-                        self.relative_quaternion.copy()
-                    )
-                return self.held_quaternion
-        else:
-            self.stationary_since = None
-            self.held_quaternion = None
-
         return self.relative_quaternion
 
     def publish(self):
