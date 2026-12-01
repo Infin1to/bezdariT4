@@ -261,7 +261,7 @@ class OdometryNode(Node):
             np.linalg.norm(command_linear)
         )
 
-        if has_command and linear_command_size < 0.025:
+        if has_command and linear_command_size < 0.025 and abs(command_angular) < 0.025:
             candidate_trunk = self.trunk_position.copy()
         else:
             matched_scan, quality = self.match_translation(
@@ -289,8 +289,8 @@ class OdometryNode(Node):
             if has_command:
                 if valid_match:
                     candidate_trunk = (
-                        0.15 * raw_candidate
-                        + 0.85 * predicted_trunk
+                        0.75 * raw_candidate
+                        + 0.25 * predicted_trunk
                     )
                 else:
                     candidate_trunk = predicted_trunk
@@ -342,6 +342,13 @@ class OdometryNode(Node):
         initial_position
     ):
         tree = cKDTree(reference)
+        left = reference - np.roll(reference, 1, axis=0)
+        right = np.roll(reference, -1, axis=0) - reference
+        tangent = left + right
+        length = np.linalg.norm(tangent, axis=1)
+        usable = ((length > 0.02) & (np.linalg.norm(left, axis=1) < 0.25)
+                  & (np.linalg.norm(right, axis=1) < 0.25))
+        normal = np.column_stack((-tangent[:, 1], tangent[:, 0])) / np.maximum(length[:, None], 1e-8)
         position = initial_position.copy()
         quality = float("inf")
 
@@ -353,7 +360,7 @@ class OdometryNode(Node):
                 workers=1
             )
 
-            valid = np.isfinite(distances) & (distances < 0.40)
+            valid = np.isfinite(distances) & (distances < 0.40) & usable[indices]
 
             if np.count_nonzero(valid) < 50:
                 return initial_position, float("inf")
@@ -370,7 +377,14 @@ class OdometryNode(Node):
                 - transformed[valid]
             )
 
-            correction = np.median(differences, axis=0)
+            normals = normal[indices[valid]]
+            residual = np.sum(differences * normals, axis=1)
+            weights = np.minimum(1.0, 0.025 / np.maximum(np.abs(residual), 1e-8))
+            weighted = normals * weights[:, None]
+            matrix = normals.T @ weighted
+            if np.linalg.eigvalsh(matrix)[0] < 2.0:
+                return initial_position, float("inf")
+            correction = np.linalg.solve(matrix, weighted.T @ residual)
 
             if (
                 not np.isfinite(correction).all()
